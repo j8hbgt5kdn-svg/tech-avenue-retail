@@ -225,7 +225,7 @@ class Handler(BaseHTTPRequestHandler):
      for s in shops:
       code=s['code'];n=one(c,'SELECT COUNT(*) AS n FROM ta_visits WHERE store=? AND last_seen>=?',(code,period))['n'];click=one(c,'SELECT COUNT(*) AS n FROM ta_events WHERE store=? AND created>=?',(code,period))['n']
       agg=one(c,"SELECT COUNT(*) AS count,COALESCE(SUM(CASE WHEN status='delivered' AND kind='order' THEN total ELSE 0 END),0) AS revenue,COALESCE(SUM(CASE WHEN status='delivered' AND kind='order' THEN total-cost-expense ELSE 0 END),0) AS profit FROM ta_orders WHERE store=? AND created>=?",(code,period))
-      report.append({'store':code,'name':s['name'],'visits':n,'clicks':click,**agg})
+      report.append({'store':code,'name':s['name'],'visits':n,'clicks':click,**{k:int(v) for k,v in agg.items()}})
      if r!='owner':
       for o in orders:o.pop('cost',None);o.pop('expense',None)
       for a in report:a.pop('profit',None)
