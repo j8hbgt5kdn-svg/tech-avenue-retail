@@ -213,3 +213,16 @@ dialog {background:var(--surface);}
 .bulk-list{max-height:250px;overflow:auto;overscroll-behavior:contain}
 .business-studio select,.business-studio input{max-width:100%}
 @media(max-width:350px){.business-banner img{width:30%}.business-studio .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* Retail Enterprise additions — existing glass theme tokens and nav preserved. */
+.enterprise-studio,.assistant-results {display:grid;gap:12px;min-width:0}
+.enterprise-studio .panel{min-width:0;overflow-wrap:anywhere}
+.assistant-launch{color:var(--accent-ink);background:var(--tint);margin:0 0 12px}
+.assistant-item{display:flex;gap:12px;align-items:center;padding:12px 0;border-top:1px solid var(--line);min-width:0}
+.assistant-item img{width:80px;height:80px;object-fit:contain;flex:0 0 auto;border-radius:12px}
+.assistant-item div{min-width:0;overflow-wrap:anywhere}
+.assistant-item p{margin:4px 0}
+.avito-external{display:block;text-align:center;padding:12px;border-radius:var(--design-radius);background:var(--tint);color:var(--accent-ink);margin:10px 0}
+@media(min-width:650px){.admin-tabs button:last-child:nth-child(odd){grid-column:auto}}
+@media(min-width:650px){.admin-tabs:has(>button:nth-child(10)){grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(min-width:900px){.admin-tabs:has(>button:nth-child(10)){grid-template-columns:repeat(5,minmax(0,1fr))}}
