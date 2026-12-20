@@ -31,6 +31,31 @@ def db():
 def rows(c,q,a=()):return [dict(x) for x in c.execute(q,a)]
 def one(c,q,a=()):
  r=c.execute(q,a).fetchone();return dict(r) if r else None
+# Global retail appearance, independent of the wholesale database.
+DESIGN_DEFAULT={'theme':'light','opacity':72,'radius':20,'blur':22,'density':'comfortable','accent':'blue','banner_enabled':False,'banner_title':'','banner_text':'','banner_motion':True}
+def validate_design(d):
+ if not isinstance(d,dict) or set(d)!=set(DESIGN_DEFAULT):raise ValueError('Неверные параметры оформления')
+ out={}
+ for k,options in {'theme':('light','dark','auto'),'density':('comfortable','compact'),'accent':('blue','graphite','orange')}.items():
+  if d[k] not in options:raise ValueError('Недопустимый вариант оформления')
+  out[k]=d[k]
+ for k,lo,hi in [('opacity',35,95),('radius',12,32),('blur',0,32)]:
+  v=d[k]
+  if type(v) is not int or not lo<=v<=hi:raise ValueError('Параметр оформления вне диапазона')
+  out[k]=v
+ for k in ('banner_enabled','banner_motion'):
+  if type(d[k]) is not bool:raise ValueError('Неверное значение переключателя')
+  out[k]=d[k]
+ for k,limit in [('banner_title',70),('banner_text',160)]:
+  out[k]=txt(d[k],limit)
+ if out['banner_enabled'] and not out['banner_title']:raise ValueError('Введите заголовок баннера')
+ return out
+def get_design(c):
+ row=one(c,'SELECT payload FROM ta_design WHERE id=1')
+ if row:
+  try:return validate_design(json.loads(row['payload']))
+  except (ValueError,TypeError,KeyError):pass
+ return dict(DESIGN_DEFAULT)
 def init():
  with db() as c:
   c.execute("CREATE TABLE IF NOT EXISTS ta_stores(code TEXT PRIMARY KEY,name TEXT NOT NULL,contacts TEXT NOT NULL DEFAULT '{}',managers TEXT NOT NULL DEFAULT '[]',avito_bp INTEGER NOT NULL DEFAULT 0,safe_bp INTEGER NOT NULL DEFAULT 0)")
@@ -45,6 +70,7 @@ def init():
   c.execute("CREATE TABLE IF NOT EXISTS ta_orders(id TEXT PRIMARY KEY,uid TEXT NOT NULL,store TEXT NOT NULL,first_store TEXT NOT NULL,mode TEXT NOT NULL,items TEXT NOT NULL,total BIGINT NOT NULL,cost BIGINT NOT NULL,status TEXT NOT NULL,contact TEXT NOT NULL,name TEXT NOT NULL,comment TEXT NOT NULL,created BIGINT NOT NULL,carrier TEXT NOT NULL DEFAULT '',tracking TEXT NOT NULL DEFAULT '',track_url TEXT NOT NULL DEFAULT '',expense BIGINT NOT NULL DEFAULT 0,kind TEXT NOT NULL DEFAULT 'order',nonce TEXT NOT NULL,UNIQUE(uid,nonce))")
   c.execute("CREATE TABLE IF NOT EXISTS ta_events(id TEXT PRIMARY KEY,uid TEXT NOT NULL,store TEXT NOT NULL,channel TEXT NOT NULL,sku TEXT NOT NULL,created BIGINT NOT NULL)")
   c.execute("CREATE INDEX IF NOT EXISTS ta_orders_store_date ON ta_orders(store,created)")
+  c.execute("CREATE TABLE IF NOT EXISTS ta_design(id INTEGER PRIMARY KEY,payload TEXT NOT NULL)")
   retail_drive.init(c)
   for k,v in STORES.items():c.execute('INSERT INTO ta_stores(code,name) VALUES(?,?) ON CONFLICT(code) DO NOTHING',(k,v))
   if DEMO and not one(c,'SELECT sku FROM ta_products LIMIT 1'):
@@ -200,9 +226,9 @@ def role(c,tid):
  managed=[s['code'] for s in rows(c,'SELECT code,managers FROM ta_stores') if tid in json.loads(s['managers'])]
  return ('manager',managed) if managed else ('buyer',[])
 class Handler(BaseHTTPRequestHandler):
- def reply(self,status,data,ctype='application/json; charset=utf-8'):
+ def reply(self,status,data,ctype='application/json; charset=utf-8',cache='no-store'):
   b=js(data).encode() if isinstance(data,(dict,list)) else data
-  self.send_response(status);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','strict-origin-when-cross-origin')
+  self.send_response(status);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control',cache);self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','strict-origin-when-cross-origin')
   if getattr(self,'cookie',None):self.send_header('Set-Cookie','ta_session='+self.cookie+'; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000'+('' if DEMO else '; Secure'))
   self.end_headers();self.wfile.write(b)
  def do_GET(self):self.run()
@@ -217,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
    if not p.path.startswith('/api/'): 
     f={'/':'index.html','/style.css':'style.css','/app.js':'app.js','/placeholder.webp':'placeholder.webp'}.get(p.path)
     if not f:return self.reply(404,{'error':'Не найдено'})
-    return self.reply(200,(ROOT/'public'/f).read_bytes(),{'html':'text/html; charset=utf-8','css':'text/css','js':'application/javascript','webp':'image/webp'}[f.split('.')[-1]])
+    return self.reply(200,(ROOT/'public'/f).read_bytes(),{'html':'text/html; charset=utf-8','css':'text/css','js':'application/javascript','webp':'image/webp'}[f.split('.')[-1]],'public, max-age=86400' if f in ('style.css','app.js') and q.get('v')=='130' else 'no-store')
    d={}
    if post:
     n=int(self.headers.get('Content-Length',0))
@@ -257,6 +283,7 @@ class Handler(BaseHTTPRequestHandler):
    with db() as c:
     r,allowed=role(c,tid)
     if path.startswith('admin/') and r=='buyer':raise PermissionError('Нет доступа')
+    if path=='admin/design' and r!='owner':raise PermissionError('Нет доступа')
     if path=='catalog' and not post:
      now=int(time.time());c.execute('INSERT INTO ta_visits(uid,store,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(uid,store) DO UPDATE SET last_seen=excluded.last_seen',(uid,store,now,now))
      if tg:
@@ -265,6 +292,12 @@ class Handler(BaseHTTPRequestHandler):
      s=one(c,'SELECT * FROM ta_stores WHERE code=?',(store,));over={x['sku']:x for x in rows(c,'SELECT * FROM ta_prices WHERE store=?',(store,))}
      result={'store':store,'shop':s['name'],'contacts':json.loads(s['contacts']),'role':r,'demo':DEMO,'products':[view_product(x,s,over.get(x['sku'])) for x in rows(c,'SELECT * FROM ta_products WHERE active=1 ORDER BY name')]}
      retail_drive.overlay(c,result['products'])
+     result['design']=get_design(c)
+    elif path=='design' and not post:result=get_design(c)
+    elif path=='admin/design' and not post and r=='owner':result=get_design(c)
+    elif path=='admin/design' and post and r=='owner':
+     result=validate_design(d)
+     c.execute('INSERT INTO ta_design(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(js(result),))
     elif path=='admin/drive/status' and not post and r=='owner':result=retail_drive.status(c)
     elif path=='admin/drive/sync' and post and r=='owner':result=retail_drive.queue(c)
     elif path=='orders' and not post:
