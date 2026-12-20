@@ -1,4 +1,5 @@
 """Tech Avenue Retail - independent retail service. No writes to wholesale DB."""
+import retail_import, retail_drive
 import csv, io, json, os, re, secrets, time, hmac, hashlib, sqlite3, threading, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
@@ -34,11 +35,17 @@ def init():
  with db() as c:
   c.execute("CREATE TABLE IF NOT EXISTS ta_stores(code TEXT PRIMARY KEY,name TEXT NOT NULL,contacts TEXT NOT NULL DEFAULT '{}',managers TEXT NOT NULL DEFAULT '[]',avito_bp INTEGER NOT NULL DEFAULT 0,safe_bp INTEGER NOT NULL DEFAULT 0)")
   c.execute("CREATE TABLE IF NOT EXISTS ta_products(sku TEXT PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,stock INTEGER NOT NULL DEFAULT 0,photos TEXT NOT NULL DEFAULT '[]',specs TEXT NOT NULL DEFAULT '{}',cost BIGINT NOT NULL DEFAULT 0,cash BIGINT NOT NULL DEFAULT 0,avito BIGINT NOT NULL DEFAULT 0,safe BIGINT NOT NULL DEFAULT 0,active INTEGER NOT NULL DEFAULT 1,shared INTEGER NOT NULL DEFAULT 0)")
+  for col in ('brand','description','type'):
+   exists=one(c,"SELECT column_name FROM information_schema.columns WHERE table_name='ta_products' AND table_schema=current_schema() AND column_name=?",(col,)) if DSN else any(r['name']==col for r in rows(c,'PRAGMA table_info(ta_products)'))
+   if not exists:c.execute("ALTER TABLE ta_products ADD COLUMN "+col+" TEXT NOT NULL DEFAULT ''")
+  c.execute("CREATE TABLE IF NOT EXISTS ta_audience(tid TEXT PRIMARY KEY,name TEXT NOT NULL,username TEXT NOT NULL,first_seen BIGINT NOT NULL,last_seen BIGINT NOT NULL)")
+  c.execute("CREATE TABLE IF NOT EXISTS ta_membership(tid TEXT PRIMARY KEY,status TEXT NOT NULL,checked BIGINT NOT NULL)")
   c.execute("CREATE TABLE IF NOT EXISTS ta_prices(store TEXT NOT NULL,sku TEXT NOT NULL,cash BIGINT NOT NULL DEFAULT 0,avito BIGINT NOT NULL DEFAULT 0,safe BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(store,sku))")
   c.execute("CREATE TABLE IF NOT EXISTS ta_visits(uid TEXT NOT NULL,store TEXT NOT NULL,first_seen BIGINT NOT NULL,last_seen BIGINT NOT NULL,PRIMARY KEY(uid,store))")
   c.execute("CREATE TABLE IF NOT EXISTS ta_orders(id TEXT PRIMARY KEY,uid TEXT NOT NULL,store TEXT NOT NULL,first_store TEXT NOT NULL,mode TEXT NOT NULL,items TEXT NOT NULL,total BIGINT NOT NULL,cost BIGINT NOT NULL,status TEXT NOT NULL,contact TEXT NOT NULL,name TEXT NOT NULL,comment TEXT NOT NULL,created BIGINT NOT NULL,carrier TEXT NOT NULL DEFAULT '',tracking TEXT NOT NULL DEFAULT '',track_url TEXT NOT NULL DEFAULT '',expense BIGINT NOT NULL DEFAULT 0,kind TEXT NOT NULL DEFAULT 'order',nonce TEXT NOT NULL,UNIQUE(uid,nonce))")
   c.execute("CREATE TABLE IF NOT EXISTS ta_events(id TEXT PRIMARY KEY,uid TEXT NOT NULL,store TEXT NOT NULL,channel TEXT NOT NULL,sku TEXT NOT NULL,created BIGINT NOT NULL)")
   c.execute("CREATE INDEX IF NOT EXISTS ta_orders_store_date ON ta_orders(store,created)")
+  retail_drive.init(c)
   for k,v in STORES.items():c.execute('INSERT INTO ta_stores(code,name) VALUES(?,?) ON CONFLICT(code) DO NOTHING',(k,v))
   if DEMO and not one(c,'SELECT sku FROM ta_products LIMIT 1'):
    for sku,n,cat,stock,price,sp in [('F2MAX','KUGOO F2 MAX','Электросамокаты',12,49900,{'Мощность':'1000 Вт','Ёмкость аккумулятора':'20,8 А·ч'}),('F1PRO','KUGOO F1 PRO','Электросамокаты',8,39900,{'Мощность':'800 Вт','Скорость':'50 км/ч','Напряжение':'48 В','Ёмкость аккумулятора':'18 А·ч'}),('WISH04','KUGOO WISH 04 PRO','Электропитбайки',2,165000,{'Мощность':'5000 Вт','Напряжение':'72 В','Ёмкость аккумулятора':'36 А·ч'}),('F3STORM','KUGOO F3 STORM','Электросамокаты',0,0,{})]:
@@ -86,20 +93,53 @@ def price(p,s,o=None):
   out[m]=v or None
  return out
 def view_product(p,s,o=None):
- return {k:p[k] for k in ('sku','name','category','stock')}|{'photos':json.loads(p['photos']),'specs':json.loads(p['specs']),'prices':price(p,s,o)}
+ return {k:p[k] for k in ('sku','name','category','stock','brand','description','type')}|{'photos':json.loads(p['photos']),'specs':json.loads(p['specs']),'prices':price(p,s,o)}
 def store_code(v):return v if v in STORES else 'DIRECT'
 def save_product(c,d):
  sku=txt(d['sku'],100)
  if not sku:raise ValueError('Нужен артикул')
  name=txt(d['name'],200)
  if not name:raise ValueError('Нужно название')
- photos=[url(x) for x in d.get('photos',[])][:5]
+ photos=[photo_url(x) for x in d.get('photos',[])][:5]
  specs={txt(k,60):txt(v,100) for k,v in d.get('specs',{}).items() if v}
  p=[sku,name,txt(d.get('category',''),100),amount(d.get('stock',0),1000000),js(photos),js(specs),amount(d.get('cost',0)),*[amount(d.get(m,0)) for m in MODES],int(bool(d.get('active',True)))]
- current=one(c,'SELECT shared FROM ta_products WHERE sku=?',(sku,))
+ current=one(c,'SELECT * FROM ta_products WHERE sku=?',(sku,))
+ meta=[txt(d.get(k,(current or {}).get(k,'')),n) for k,n in [('brand',100),('description',3000),('type',100)]]
  if current and current['shared']: # local prices and cost only for shared items
-  c.execute('UPDATE ta_products SET cost=?,cash=?,avito=?,safe=? WHERE sku=?',(p[6],p[7],p[8],p[9],sku));return
+  c.execute('UPDATE ta_products SET cost=?,cash=?,avito=?,safe=?,brand=?,description=?,type=? WHERE sku=?',(p[6],p[7],p[8],p[9],*meta,sku));return
  c.execute('INSERT INTO ta_products(sku,name,category,stock,photos,specs,cost,cash,avito,safe,active) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sku) DO UPDATE SET name=excluded.name,category=excluded.category,stock=excluded.stock,photos=excluded.photos,specs=excluded.specs,cost=excluded.cost,cash=excluded.cash,avito=excluded.avito,safe=excluded.safe,active=excluded.active',p)
+ c.execute('UPDATE ta_products SET brand=?,description=?,type=? WHERE sku=?',(*meta,sku))
+def photo_url(v):
+ v=url(v)
+ m=re.fullmatch(r'https://drive.google.com/file/d/([A-Za-z0-9_-]+)/view(?:[?].*)?',v)
+ return 'https://drive.google.com/thumbnail?id='+m[1]+'&sz=w1000' if m else v
+def import_catalog(c,raw):
+ items=list(retail_import.records(raw))
+ if not items:raise ValueError('Нет товаров для импорта')
+ for d in items:
+  old=one(c,'SELECT * FROM ta_products WHERE sku=?',(d['sku'],))
+  merged=dict(old or {'stock':0,'cost':0,'cash':0,'avito':0,'safe':0,'category':'','active':False,'brand':'','description':'','type':''})
+  merged['photos']=json.loads(merged.get('photos','[]'));merged['specs']=json.loads(merged.get('specs','{}'))
+  merged.update(d)
+  if not merged['specs'] and merged['description']:
+   for key,pattern in [('Мощность',r'Мощность(?: мотора)?: ([^;]+)'),('Скорость',r'Скорость: ([^;]+)'),('Напряжение',r'Напряжение: ([^;]+)'),('Ёмкость аккумулятора',r'АКБ: ([^;]+)'),('Размер колёс',r'Кол[её]са: ([^;]+)')]:
+    m=re.search(pattern,merged['description'],re.I)
+    if m:merged['specs'][key]=m[1].strip()
+  save_product(c,merged)
+ return len(items)
+def membership(tid):
+ channel=os.getenv('RETAIL_AUDIENCE_CHANNEL','')
+ if not BOT or not channel or DEMO:return 'unknown'
+ try:
+  q=urllib.parse.urlencode({'chat_id':channel,'user_id':tid})
+  with urllib.request.urlopen('https://api.telegram.org/bot'+BOT+'/getChatMember?'+q,timeout=4) as response:
+   j=json.load(response)
+  if not j.get('ok'):return 'unknown'
+  r=j['result'];status=r['status']
+  if status in ('creator','administrator','member') or (status=='restricted' and r.get('is_member')):return 'yes'
+  if status in ('left','kicked') or status=='restricted':return 'no'
+ except Exception:pass
+ return 'unknown'
 def sync_catalog():
  if not SOURCE:raise ValueError('Настройте CATALOG_READONLY_URL и представление tech_avenue_catalog')
  import psycopg
@@ -170,7 +210,11 @@ class Handler(BaseHTTPRequestHandler):
  def run(self):
   p=urllib.parse.urlsplit(self.path);q=dict(urllib.parse.parse_qsl(p.query));post=self.command=='POST'
   try:
-   if not p.path.startswith('/api/'):
+   if p.path.startswith('/media/drive/') and not post:
+    try:return self.reply(200,retail_drive.media(db,p.path.rsplit('/',1)[-1]),'image/webp')
+    except FileNotFoundError:return self.reply(404,{'error':'Фото не найдено'})
+    except Exception:return self.reply(503,{'error':'Фото временно недоступно'})
+   if not p.path.startswith('/api/'): 
     f={'/':'index.html','/style.css':'style.css','/app.js':'app.js','/placeholder.webp':'placeholder.webp'}.get(p.path)
     if not f:return self.reply(404,{'error':'Не найдено'})
     return self.reply(200,(ROOT/'public'/f).read_bytes(),{'html':'text/html; charset=utf-8','css':'text/css','js':'application/javascript','webp':'image/webp'}[f.split('.')[-1]])
@@ -196,13 +240,33 @@ class Handler(BaseHTTPRequestHandler):
     with db() as c:
      if role(c,tid)[0]!='owner':raise PermissionError('Нет доступа')
     return self.reply(200,{'count':sync_catalog()})
+   if path=='admin/audience/check' and post:
+    with db() as c:
+     if role(c,tid)[0]!='owner':raise PermissionError('Нет доступа')
+     target=txt(d['tid'],20)
+     if not one(c,'SELECT tid FROM ta_audience WHERE tid=?',(target,)):raise ValueError('Неизвестный пользователь')
+    status=membership(target)
+    with db() as c:c.execute('INSERT INTO ta_membership(tid,status,checked) VALUES(?,?,?) ON CONFLICT(tid) DO UPDATE SET status=excluded.status,checked=excluded.checked',(target,status,int(time.time())))
+    return self.reply(200,{'status':status})
+   if path=='admin/sheets' and post:
+    with db() as c:
+     if role(c,tid)[0]!='owner':raise PermissionError('Нет доступа')
+    rawrows=retail_import.google_rows()
+    with db() as c:result={'count':import_catalog(c,rawrows)}
+    return self.reply(200,result)
    with db() as c:
     r,allowed=role(c,tid)
     if path.startswith('admin/') and r=='buyer':raise PermissionError('Нет доступа')
     if path=='catalog' and not post:
      now=int(time.time());c.execute('INSERT INTO ta_visits(uid,store,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(uid,store) DO UPDATE SET last_seen=excluded.last_seen',(uid,store,now,now))
+     if tg:
+      u=json.loads(dict(urllib.parse.parse_qsl(raw))['user']);name=' '.join(str(u.get(k,'')) for k in ('first_name','last_name')).strip()[:200]
+      c.execute('INSERT INTO ta_audience(tid,name,username,first_seen,last_seen) VALUES(?,?,?,?,?) ON CONFLICT(tid) DO UPDATE SET name=excluded.name,username=excluded.username,last_seen=excluded.last_seen',(tid,name,str(u.get('username',''))[:100],now,now))
      s=one(c,'SELECT * FROM ta_stores WHERE code=?',(store,));over={x['sku']:x for x in rows(c,'SELECT * FROM ta_prices WHERE store=?',(store,))}
      result={'store':store,'shop':s['name'],'contacts':json.loads(s['contacts']),'role':r,'demo':DEMO,'products':[view_product(x,s,over.get(x['sku'])) for x in rows(c,'SELECT * FROM ta_products WHERE active=1 ORDER BY name')]}
+     retail_drive.overlay(c,result['products'])
+    elif path=='admin/drive/status' and not post and r=='owner':result=retail_drive.status(c)
+    elif path=='admin/drive/sync' and post and r=='owner':result=retail_drive.queue(c)
     elif path=='orders' and not post:
      result=rows(c,'SELECT id,store,mode,items,total,status,created,carrier,tracking,track_url,kind FROM ta_orders WHERE uid=? ORDER BY created DESC LIMIT 100',(uid,))
     elif path=='order' and post:
@@ -225,12 +289,17 @@ class Handler(BaseHTTPRequestHandler):
      for s in shops:
       code=s['code'];n=one(c,'SELECT COUNT(*) AS n FROM ta_visits WHERE store=? AND last_seen>=?',(code,period))['n'];click=one(c,'SELECT COUNT(*) AS n FROM ta_events WHERE store=? AND created>=?',(code,period))['n']
       agg=one(c,"SELECT COUNT(*) AS count,COALESCE(SUM(CASE WHEN status='delivered' AND kind='order' THEN total ELSE 0 END),0) AS revenue,COALESCE(SUM(CASE WHEN status='delivered' AND kind='order' THEN total-cost-expense ELSE 0 END),0) AS profit FROM ta_orders WHERE store=? AND created>=?",(code,period))
-      report.append({'store':code,'name':s['name'],'visits':n,'clicks':click,**{k:int(v) for k,v in agg.items()}})
+      channels={x['channel']:x['n'] for x in rows(c,'SELECT channel,COUNT(*) AS n FROM ta_events WHERE store=? AND created>=? GROUP BY channel',(code,period))}
+      report.append({'channels':channels,'store':code,'name':s['name'],'visits':n,'clicks':click,**{k:int(v) for k,v in agg.items()}})
      if r!='owner':
       for o in orders:o.pop('cost',None);o.pop('expense',None)
       for a in report:a.pop('profit',None)
       for s in shops:s.pop('managers',None)
      result={'stores':shops,'orders':orders,'report':report,'products':rows(c,'SELECT * FROM ta_products ORDER BY name') if r=='owner' else [],'overrides':rows(c,'SELECT * FROM ta_prices') if r=='owner' else [],'role':r}
+    elif path=='admin/audience' and not post and r=='owner':
+     result={'users':rows(c,'SELECT a.*,m.status,m.checked FROM ta_audience a LEFT JOIN ta_membership m ON a.tid=m.tid ORDER BY last_seen DESC LIMIT 2000'),'total':one(c,'SELECT COUNT(*) AS n FROM ta_audience')['n'],'channel':bool(os.getenv('RETAIL_AUDIENCE_CHANNEL')),'visits':rows(c,"SELECT uid,store FROM ta_visits WHERE uid LIKE 'tg:%'")}
+    elif path=='admin/import' and post and r=='owner':
+     result={'count':import_catalog(c,retail_import.read_upload(d))}
     elif path=='admin/store' and post and r=='owner':
      code=store_code(d['code']);cs=contacts(d['contacts']);mgr=d.get('managers',[])
      if not isinstance(mgr,list) or len(mgr)>30 or any(not re.fullmatch(r'\d{1,20}',str(x)) for x in mgr):raise ValueError('Укажите Telegram ID менеджеров')
@@ -271,4 +340,5 @@ if __name__=='__main__':
     except Exception as e:print('TA_SYNC_ERROR',type(e).__name__,flush=True)
     time.sleep(900)
   threading.Thread(target=worker,daemon=True).start()
+ threading.Thread(target=retail_drive.worker,args=(db,),daemon=True).start()
  ThreadingHTTPServer(('127.0.0.1' if DEMO else '0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()
