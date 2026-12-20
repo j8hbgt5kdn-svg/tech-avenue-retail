@@ -1,5 +1,6 @@
 """Tech Avenue Retail - independent retail service. No writes to wholesale DB."""
-import retail_import, retail_drive
+import retail_import, retail_drive, retail_enterprise as ent
+import gzip
 import csv, io, json, os, re, secrets, time, hmac, hashlib, sqlite3, threading, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
@@ -76,6 +77,7 @@ def init():
   c.execute("CREATE TABLE IF NOT EXISTS ta_business(id INTEGER PRIMARY KEY,payload TEXT NOT NULL)")
   c.execute("CREATE TABLE IF NOT EXISTS ta_order_discount(id TEXT PRIMARY KEY,discount BIGINT NOT NULL,code TEXT NOT NULL)")
   retail_drive.init(c)
+  ent.init(c)
   for k,v in STORES.items():c.execute('INSERT INTO ta_stores(code,name) VALUES(?,?) ON CONFLICT(code) DO NOTHING',(k,v))
   if DEMO and not one(c,'SELECT sku FROM ta_products LIMIT 1'):
    for sku,n,cat,stock,price,sp in [('F2MAX','KUGOO F2 MAX','Электросамокаты',12,49900,{'Мощность':'1000 Вт','Ёмкость аккумулятора':'20,8 А·ч'}),('F1PRO','KUGOO F1 PRO','Электросамокаты',8,39900,{'Мощность':'800 Вт','Скорость':'50 км/ч','Напряжение':'48 В','Ёмкость аккумулятора':'18 А·ч'}),('WISH04','KUGOO WISH 04 PRO','Электропитбайки',2,165000,{'Мощность':'5000 Вт','Напряжение':'72 В','Ёмкость аккумулятора':'36 А·ч'}),('F3STORM','KUGOO F3 STORM','Электросамокаты',0,0,{})]:
@@ -235,7 +237,7 @@ def best_discount(promos,sku,code=''):
  return max((p['percent'] for p in promos if p['sku'] in ('',sku) and (not p['code'] or p['code']==code)),default=0)
 def discounted(v,pct):
  return max(1,(v*(100-pct)+50)//100) if v else v
-def prepare_order(c,store,d):
+def prepare_order(c,store,d,uid=''):
  s=one(c,'SELECT * FROM ta_stores WHERE code=?',(store,))
  mode=d.get('mode');kind=d.get('kind','order')
  if mode not in MODES or kind not in ('order','quote'):raise ValueError('Выберите способ покупки')
@@ -244,6 +246,8 @@ def prepare_order(c,store,d):
  code=promo_code(d.get('promo',''))
  if kind=='quote' and code:raise ValueError('Промокод доступен только для заказа с известной ценой')
  promos=active_promotions(c,store) if kind=='order' else []
+ loyalty=ent.loyalty(c,uid) if kind=='order' else {'percent':0,'personal':0}
+ vip=max(loyalty['percent'],loyalty['personal'])
  items=[];total=cost=discount=0;seen=set();eligible=False
  for x in raw:
   sku=txt(x['sku'],100);q=amount(x['qty'],1000)
@@ -253,7 +257,7 @@ def prepare_order(c,store,d):
   v=price(p,s,one(c,'SELECT * FROM ta_prices WHERE store=? AND sku=?',(store,sku)))[mode]
   if kind=='order' and (not v or q>p['stock']):raise ValueError('Цена или остаток изменились. Обновите каталог.')
   if code and any(t['code']==code and t['sku'] in ('',sku) for t in promos):eligible=True
-  unit=discounted(v,best_discount(promos,sku,code)) if kind=='order' else None
+  unit=discounted(v,max(vip,best_discount(promos,sku,code))) if kind=='order' else None
   items.append({'sku':sku,'name':p['name'],'qty':q,'unit':unit})
   if kind=='order':total+=unit*q;discount+=(v-unit)*q
   cost+=p['cost']*q
@@ -290,7 +294,7 @@ def create_order(c,uid,store,first,d):
  mode=d.get('mode');kind=d.get('kind','order')
  contact=txt(d.get('contact',''),150);name=txt(d.get('name',''),100)
  if not contact or not name:raise ValueError('Укажите имя и контакт')
- preview,cost,code=prepare_order(c,store,d)
+ preview,cost,code=prepare_order(c,store,d,uid)
  items=preview['items'];total=preview['total']
  if kind=='order':
   if 'expected_total' in d:
@@ -299,6 +303,7 @@ def create_order(c,uid,store,first,d):
  oid=secrets.token_hex(8)
  insert=c.execute('INSERT INTO ta_orders(id,uid,store,first_store,mode,items,total,cost,status,contact,name,comment,created,kind,nonce) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,nonce) DO NOTHING',(oid,uid,store,first,mode,js(items),total,cost,'new',contact,name,txt(d.get('comment',''),500),int(time.time()),kind,nonce))
  if not insert.rowcount:return one(c,'SELECT id,total FROM ta_orders WHERE uid=? AND nonce=?',(uid,nonce)),False
+ if kind=='order':ent.clear_cart(c,uid)
  if preview['discount']:c.execute('INSERT INTO ta_order_discount(id,discount,code) VALUES(?,?,?)',(oid,preview['discount'],code))
  return {'id':oid,'total':total,'discount':preview['discount']},True
 def role(c,tid):
@@ -306,10 +311,27 @@ def role(c,tid):
  if not tid:return 'buyer',[]
  managed=[s['code'] for s in rows(c,'SELECT code,managers FROM ta_stores') if tid in json.loads(s['managers'])]
  return ('manager',managed) if managed else ('buyer',[])
+def retail_products(c,store,uid):
+ s=one(c,'SELECT * FROM ta_stores WHERE code=?',(store,));over={x['sku']:x for x in rows(c,'SELECT * FROM ta_prices WHERE store=?',(store,))}
+ products=[view_product(x,s,over.get(x['sku'])) for x in rows(c,'SELECT * FROM ta_products WHERE active=1 ORDER BY name')]
+ promos=[p for p in active_promotions(c,store) if not p['code']]
+ loyalty=ent.loyalty(c,uid);vip=max(loyalty['percent'],loyalty['personal'])
+ links=ent.avito_public(c,store)
+ for p in products:
+  pct=max(vip,best_discount(promos,p['sku']))
+  if pct and p['stock']>0:
+   p['base_prices']=p['prices'].copy();p['prices']={k:discounted(v,pct) for k,v in p['prices'].items()};p['discount_percent']=pct
+  if p['sku'] in links:p['avito_url']=links[p['sku']]
+ return products,loyalty,promos
 class Handler(BaseHTTPRequestHandler):
  def reply(self,status,data,ctype='application/json; charset=utf-8',cache='no-store'):
   b=js(data).encode() if isinstance(data,(dict,list)) else data
-  self.send_response(status);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control',cache);self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','strict-origin-when-cross-origin')
+  compress=cache.startswith('public') and len(b)>4096 and any(x.strip()=='gzip' or x.strip().startswith('gzip;q=1') for x in self.headers.get('Accept-Encoding','').split(','))
+  if compress:b=gzip.compress(b,compresslevel=3)
+  self.send_response(status)
+  if cache.startswith('public'):self.send_header('Vary','Accept-Encoding')
+  if compress:self.send_header('Content-Encoding','gzip')
+  self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control',cache);self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','strict-origin-when-cross-origin')
   if getattr(self,'cookie',None):self.send_header('Set-Cookie','ta_session='+self.cookie+'; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000'+('' if DEMO else '; Secure'))
   self.end_headers();self.wfile.write(b)
  def do_GET(self):self.run()
@@ -324,7 +346,7 @@ class Handler(BaseHTTPRequestHandler):
    if not p.path.startswith('/api/'): 
     f={'/':'index.html','/style.css':'style.css','/app.js':'app.js','/placeholder.webp':'placeholder.webp'}.get(p.path)
     if not f:return self.reply(404,{'error':'Не найдено'})
-    return self.reply(200,(ROOT/'public'/f).read_bytes(),{'html':'text/html; charset=utf-8','css':'text/css','js':'application/javascript','webp':'image/webp'}[f.split('.')[-1]],'public, max-age=86400' if f in ('style.css','app.js') and q.get('v')=='150' else 'no-store')
+    return self.reply(200,(ROOT/'public'/f).read_bytes(),{'html':'text/html; charset=utf-8','css':'text/css','js':'application/javascript','webp':'image/webp'}[f.split('.')[-1]],'public, max-age=86400' if f in ('style.css','app.js') and q.get('v')=='200' else 'no-store')
    d={}
    if post:
     n=int(self.headers.get('Content-Length',0))
@@ -346,7 +368,9 @@ class Handler(BaseHTTPRequestHandler):
    if path=='admin/sync' and post:
     with db() as c:
      if role(c,tid)[0]!='owner':raise PermissionError('Нет доступа')
-    return self.reply(200,{'count':sync_catalog()})
+    n=sync_catalog()
+    with db() as c:ent.audit(c,tid,path);ent.job(c,'catalog','ok',str(n))
+    return self.reply(200,{'count':n})
    if path=='admin/audience/check' and post:
     with db() as c:
      if role(c,tid)[0]!='owner':raise PermissionError('Нет доступа')
@@ -359,36 +383,72 @@ class Handler(BaseHTTPRequestHandler):
     with db() as c:
      if role(c,tid)[0]!='owner':raise PermissionError('Нет доступа')
     rawrows=retail_import.google_rows()
-    with db() as c:result={'count':import_catalog(c,rawrows)}
+    with db() as c:result={'count':import_catalog(c,rawrows)};ent.audit(c,tid,path);ent.job(c,'sheets','ok',str(result['count']))
     return self.reply(200,result)
+   if path=='admin/enterprise/backup' and not post:
+    with db() as c:
+     if role(c,tid)[0]!='owner':raise PermissionError('Нет доступа')
+     ent.audit(c,tid,path)
+    return self.reply(200,ent.backup_snapshot(db,bool(DSN)))
+   if path=='admin/avito/sync' and post:
+    target=d.get('store','')
+    if target not in STORES:raise ValueError('Неизвестный магазин')
+    with db() as c:
+     if role(c,tid)[0]!='owner':raise PermissionError('Нет доступа')
+     if not ent.avito_configured(target):raise ValueError('Настройте ключи Авито для выбранного магазина')
+     prior=ent.one(c,'SELECT updated FROM ta_job_status WHERE name=?',('avito:'+target,))
+     if prior and prior['updated']>int(time.time())-60:raise ValueError('Повторите через минуту')
+    result=ent.avito_sync(db,target)
+    with db() as c:ent.audit(c,tid,path)
+    return self.reply(200,result)
+   if path=='assistant' and post:
+    category=txt(d.get('category',''),100);budget=amount(d.get('budget',0));priority=d.get('priority','price')
+    if priority not in ('price','power','battery'):raise ValueError('Выберите приоритет')
+    with db() as c:
+     candidates=ent.shortlist(retail_products(c,store,uid)[0],category,budget,priority)
+     use_ai=bool(candidates and d.get('use_ai') is True and not DEMO and uid.startswith('tg:') and ent.settings(c)['ai_enabled'] and ent.ai_configured() and ent.reserve_ai(c,uid))
+    ranked=None
+    if use_ai:
+     try:ranked=ent.ai_rank(candidates,priority)
+     except Exception:pass
+    return self.reply(200,{'skus':ranked or [p['sku'] for p in candidates[:3]],'engine':'ai' if ranked else 'catalog'})
    with db() as c:
     r,allowed=role(c,tid)
     if path.startswith('admin/') and r=='buyer':raise PermissionError('Нет доступа')
-    if path in ('admin/design','admin/availability','admin/business','admin/promotions','admin/bulk') and r!='owner':raise PermissionError('Нет доступа')
+    if (path in ('admin/design','admin/availability','admin/business','admin/promotions','admin/bulk') or path.startswith(('admin/enterprise','admin/avito'))) and r!='owner':raise PermissionError('Нет доступа')
     if path=='catalog' and not post:
      now=int(time.time());c.execute('INSERT INTO ta_visits(uid,store,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(uid,store) DO UPDATE SET last_seen=excluded.last_seen',(uid,store,now,now))
      if tg:
       u=json.loads(dict(urllib.parse.parse_qsl(raw))['user']);name=' '.join(str(u.get(k,'')) for k in ('first_name','last_name')).strip()[:200]
       c.execute('INSERT INTO ta_audience(tid,name,username,first_seen,last_seen) VALUES(?,?,?,?,?) ON CONFLICT(tid) DO UPDATE SET name=excluded.name,username=excluded.username,last_seen=excluded.last_seen',(tid,name,str(u.get('username',''))[:100],now,now))
-     s=one(c,'SELECT * FROM ta_stores WHERE code=?',(store,));over={x['sku']:x for x in rows(c,'SELECT * FROM ta_prices WHERE store=?',(store,))}
-     result={'store':store,'shop':s['name'],'contacts':json.loads(s['contacts']),'role':r,'demo':DEMO,'products':[view_product(x,s,over.get(x['sku'])) for x in rows(c,'SELECT * FROM ta_products WHERE active=1 ORDER BY name')]}
+     s=one(c,'SELECT * FROM ta_stores WHERE code=?',(store,))
+     products,loyalty,promos=retail_products(c,store,uid)
+     result={'store':store,'shop':s['name'],'contacts':json.loads(s['contacts']),'role':r,'demo':DEMO,'products':products,'loyalty':loyalty,'reminders':ent.consent(c,uid),'ai_available':bool(ent.settings(c)['ai_enabled'] and ent.ai_configured() and uid.startswith('tg:'))}
      retail_drive.overlay(c,result['products'])
      result['design']=get_design(c)
      result['shops']=[{'code':x['code'],'name':x['name']} for x in rows(c,"SELECT code,name FROM ta_stores WHERE code<>'DIRECT' ORDER BY code")]
      availability={}
      for a in rows(c,"SELECT a.sku,a.store,a.status,a.updated FROM ta_store_availability a JOIN ta_products p ON p.sku=a.sku JOIN ta_stores s ON s.code=a.store WHERE p.active=1 AND a.store<>'DIRECT'"):
       availability.setdefault(a['sku'],{})[a['store']]={'status':a['status'],'updated':a['updated']}
-     promos=[p for p in active_promotions(c,store) if not p['code']]
-     for product in result['products']:
-      product['availability']=availability.get(product['sku'],{})
-      pct=best_discount(promos,product['sku'])
-      if pct and product['stock']>0:
-       product['base_prices']=product['prices'].copy()
-       product['prices']={k:discounted(v,pct) for k,v in product['prices'].items()}
-       product['discount_percent']=pct
+     for product in result['products']:product['availability']=availability.get(product['sku'],{})
      result['promotions']=[{k:p[k] for k in ('id','title','sku','percent','end')} for p in promos]
      result['banner_sku']=business_settings(c)['banner_sku']
-    elif path=='checkout/preview' and post:result=prepare_order(c,store,d)[0]
+    elif path=='checkout/preview' and post:result=prepare_order(c,store,d,uid)[0]
+    elif path=='loyalty' and not post:result=ent.loyalty(c,uid)
+    elif path=='reminders' and not post:result=ent.consent(c,uid)
+    elif path=='reminders' and post:result=ent.set_consent(c,uid,d)
+    elif path=='cart/save' and post:result=ent.save_cart(c,uid,store,d)
+    elif path=='admin/enterprise' and not post:
+     result=ent.overview(c);result['drive']=retail_drive.status(c);result['source_configured']=bool(SOURCE);result['database']='PostgreSQL' if DSN else 'SQLite demo'
+    elif path=='admin/enterprise' and post:result=ent.save_settings(c,d)
+    elif path=='admin/enterprise/offer' and post:result=ent.personal(c,d)
+    elif path=='admin/avito' and not post:
+     shop=q.get('shop','');result=ent.avito_list(c,shop)
+     s=one(c,'SELECT * FROM ta_stores WHERE code=?',(shop,))
+     over={x['sku']:x for x in rows(c,'SELECT * FROM ta_prices WHERE store=?',(shop,))}
+     products={x['sku']:x for x in rows(c,'SELECT * FROM ta_products WHERE active=1')}
+     result['retail_prices']={a['sku']:price(products[a['sku']],s,over.get(a['sku']))['avito'] for a in result['links'] if a['sku'] in products}
+    elif path=='admin/avito/link' and post:result=ent.avito_link(c,d)
     elif path=='admin/business' and not post:
      result={'settings':business_settings(c),'promotions':promotions(c),'report':business_report(c,amount(q.get('days','30'),90)),'telegram_configured':bool(BOT and (OWNER or os.getenv('RETAIL_MANAGER_CHAT_ID')))}
     elif path=='admin/business' and post:result=save_business(c,d)
@@ -470,6 +530,7 @@ class Handler(BaseHTTPRequestHandler):
      expense=amount(d.get('expense',o['expense'])) if r=='owner' else o['expense']
      c.execute('UPDATE ta_orders SET status=?,carrier=?,tracking=?,track_url=?,expense=? WHERE id=?',(st,carrier,tracking,track_url,expense,o['id']));result={'ok':True}
     else:return self.reply(404,{'error':'Не найдено'})
+    if post and path.startswith('admin/'):ent.audit(c,tid,path)
    if path=='order' and new and settings['notify_quotes' if d.get('kind')=='quote' else 'notify_orders']:
     items='\n'.join(f"{i['name']} × {i['qty']}" for i in json.loads(order_notice['items']))
     label="Запрос цены" if d.get("kind")=="quote" else "Новый заказ"
@@ -488,9 +549,15 @@ if __name__=='__main__':
  if SOURCE and os.getenv('CATALOG_AUTO_SYNC')=='1':
   def worker():
    while True:
-    try:sync_catalog()
+    try:
+     n=sync_catalog()
+     with db() as c:ent.job(c,'catalog','ok',str(n))
     except Exception as e:print('TA_SYNC_ERROR',type(e).__name__,flush=True)
     time.sleep(900)
   threading.Thread(target=worker,daemon=True).start()
  threading.Thread(target=retail_drive.worker,args=(db,),daemon=True).start()
+ def sheets_background():
+  raw=retail_import.google_rows()
+  with db() as c:return import_catalog(c,raw)
+ if not DEMO:threading.Thread(target=ent.worker,args=(db,notify,bool(DSN),sheets_background),daemon=True).start()
  ThreadingHTTPServer(('127.0.0.1' if DEMO else '0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()
