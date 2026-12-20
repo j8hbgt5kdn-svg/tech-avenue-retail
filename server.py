@@ -72,6 +72,9 @@ def init():
   c.execute("CREATE INDEX IF NOT EXISTS ta_orders_store_date ON ta_orders(store,created)")
   c.execute("CREATE TABLE IF NOT EXISTS ta_design(id INTEGER PRIMARY KEY,payload TEXT NOT NULL)")
   c.execute("CREATE TABLE IF NOT EXISTS ta_store_availability(sku TEXT NOT NULL,store TEXT NOT NULL,status TEXT NOT NULL,updated BIGINT NOT NULL,PRIMARY KEY(sku,store))")
+  c.execute("CREATE TABLE IF NOT EXISTS ta_promotions(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+  c.execute("CREATE TABLE IF NOT EXISTS ta_business(id INTEGER PRIMARY KEY,payload TEXT NOT NULL)")
+  c.execute("CREATE TABLE IF NOT EXISTS ta_order_discount(id TEXT PRIMARY KEY,discount BIGINT NOT NULL,code TEXT NOT NULL)")
   retail_drive.init(c)
   for k,v in STORES.items():c.execute('INSERT INTO ta_stores(code,name) VALUES(?,?) ON CONFLICT(code) DO NOTHING',(k,v))
   if DEMO and not one(c,'SELECT sku FROM ta_products LIMIT 1'):
@@ -194,20 +197,54 @@ def notify(chat,message):
   req=urllib.request.Request('https://api.telegram.org/bot'+BOT+'/sendMessage',data=js({'chat_id':chat,'text':message[:4000]}).encode(),headers={'Content-Type':'application/json'})
   return bool(json.load(urllib.request.urlopen(req,timeout=5)).get('ok'))
  except:return False
-def create_order(c,uid,store,first,d):
- nonce=txt(d['nonce'],80)
- if not re.fullmatch(r'[A-Za-z0-9_-]{12,80}',nonce):raise ValueError('Некорректный номер запроса')
- prev=one(c,'SELECT id,total FROM ta_orders WHERE uid=? AND nonce=?',(uid,nonce))
- if prev:return prev,False
- if one(c,'SELECT COUNT(*) AS n FROM ta_orders WHERE uid=? AND created>?',(uid,int(time.time())-60))['n']>=8:raise ValueError('Слишком много запросов. Повторите через минуту.')
+# Business Studio: isolated retail-only additive storage.
+BUSINESS_DEFAULT={'banner_sku':'','notify_orders':True,'notify_quotes':True}
+def business_settings(c):
+ row=one(c,'SELECT payload FROM ta_business WHERE id=1')
+ return BUSINESS_DEFAULT | (json.loads(row['payload']) if row else {})
+def save_business(c,d):
+ if set(d)!=set(BUSINESS_DEFAULT):raise ValueError('Проверьте настройки')
+ sku=txt(d['banner_sku'],100)
+ if sku and not one(c,'SELECT sku FROM ta_products WHERE sku=? AND active=1',(sku,)):raise ValueError('Товар недоступен')
+ if any(type(d[k]) is not bool for k in ('notify_orders','notify_quotes')):raise ValueError('Проверьте переключатели')
+ result=d|{'banner_sku':sku}
+ c.execute('INSERT INTO ta_business(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(js(result),))
+ return result
+def promotions(c):
+ return [json.loads(x['payload']) for x in rows(c,'SELECT payload FROM ta_promotions ORDER BY id')]
+def promo_code(v):
+ v=txt(v,32).upper()
+ if v and not re.fullmatch(r'[A-Z0-9_-]{2,32}',v):raise ValueError('Промокод: 2–32 латинских символа, цифры, дефис или подчёркивание')
+ return v
+def save_promotion(c,d):
+ key=txt(d.get('id',''),32) or secrets.token_hex(8)
+ if not re.fullmatch(r'[a-f0-9]{16}',key):raise ValueError('Неверный ID акции')
+ title=txt(d['title'],80);code=promo_code(d.get('code',''));sku=txt(d.get('sku',''),100)
+ shop=d.get('store','');pct=amount(d['percent'],90);start=amount(d['start'],4102444800);end=amount(d['end'],4102444800)
+ if not title or not pct or end<=start or (shop and shop not in STORES) or type(d.get('enabled')) is not bool:raise ValueError('Проверьте название, процент, магазин и срок акции')
+ if sku and not one(c,'SELECT sku FROM ta_products WHERE sku=? AND active=1',(sku,)):raise ValueError('Нет товара')
+ if code and any(x['code']==code and x['id']!=key for x in promotions(c)):raise ValueError('Такой промокод уже существует')
+ if not one(c,'SELECT id FROM ta_promotions WHERE id=?',(key,)) and len(promotions(c))>=200:raise ValueError('Лимит 200 акций. Удалите старые.')
+ result={'id':key,'title':title,'code':code,'sku':sku,'store':shop,'percent':pct,'start':start,'end':end,'enabled':d['enabled']}
+ c.execute('INSERT INTO ta_promotions(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(key,js(result)))
+ return result
+def active_promotions(c,store):
+ now=int(time.time())
+ return [p for p in promotions(c) if p['enabled'] and p['start']<=now<p['end'] and p['store'] in ('',store)]
+def best_discount(promos,sku,code=''):
+ return max((p['percent'] for p in promos if p['sku'] in ('',sku) and (not p['code'] or p['code']==code)),default=0)
+def discounted(v,pct):
+ return max(1,(v*(100-pct)+50)//100) if v else v
+def prepare_order(c,store,d):
  s=one(c,'SELECT * FROM ta_stores WHERE code=?',(store,))
  mode=d.get('mode');kind=d.get('kind','order')
  if mode not in MODES or kind not in ('order','quote'):raise ValueError('Выберите способ покупки')
- contact=txt(d.get('contact',''),150);name=txt(d.get('name',''),100)
- if not contact or not name:raise ValueError('Укажите имя и контакт')
  raw=d.get('items',[])
  if not isinstance(raw,list) or not 1<=len(raw)<=30 or (kind=='quote' and len(raw)!=1):raise ValueError('Проверьте товары')
- items=[];total=cost=0;seen=set()
+ code=promo_code(d.get('promo',''))
+ if kind=='quote' and code:raise ValueError('Промокод доступен только для заказа с известной ценой')
+ promos=active_promotions(c,store) if kind=='order' else []
+ items=[];total=cost=discount=0;seen=set();eligible=False
  for x in raw:
   sku=txt(x['sku'],100);q=amount(x['qty'],1000)
   if not q or sku in seen:raise ValueError('Проверьте количество')
@@ -215,12 +252,55 @@ def create_order(c,uid,store,first,d):
   if not p:raise ValueError('Товар недоступен')
   v=price(p,s,one(c,'SELECT * FROM ta_prices WHERE store=? AND sku=?',(store,sku)))[mode]
   if kind=='order' and (not v or q>p['stock']):raise ValueError('Цена или остаток изменились. Обновите каталог.')
-  if kind=='order' and amount(x.get('unit',0))!=v:raise ValueError('Цена изменилась. Подтвердите текущую цену.')
-  items.append({'sku':sku,'name':p['name'],'qty':q,'unit':v if kind=='order' else None});total+=(v or 0)*q if kind=='order' else 0;cost+=p['cost']*q
+  if code and any(t['code']==code and t['sku'] in ('',sku) for t in promos):eligible=True
+  unit=discounted(v,best_discount(promos,sku,code)) if kind=='order' else None
+  items.append({'sku':sku,'name':p['name'],'qty':q,'unit':unit})
+  if kind=='order':total+=unit*q;discount+=(v-unit)*q
+  cost+=p['cost']*q
+ if code and not eligible:raise ValueError('Промокод недействителен для выбранных товаров')
+ return {'items':items,'total':total,'discount':discount},cost,code
+def bulk_edit(c,d):
+ skus=d.get('skus');fields=d.get('fields')
+ if not isinstance(skus,list) or not 1<=len(skus)<=500 or len(set(skus))!=len(skus) or not isinstance(fields,dict) or not fields or set(fields)-{'cash','avito','safe','cost','stock'}:raise ValueError('Выберите товары и поля')
+ values={k:amount(v,1000000 if k=='stock' else 1000000000) for k,v in fields.items()}
+ for sku in skus:
+  p=one(c,'SELECT shared FROM ta_products WHERE sku=?',(txt(sku,100),))
+  if not p:raise ValueError('Товар не найден: '+sku)
+  if p['shared'] and 'stock' in values:raise ValueError('Остаток синхронизируемого товара нельзя изменить: '+sku)
+ for sku in skus:c.execute('UPDATE ta_products SET '+','.join(k+'=?' for k in values)+' WHERE sku=?',(*values.values(),sku))
+ return {'count':len(skus)}
+def business_report(c,days):
+ if days not in (7,30,90):raise ValueError('Выберите период')
+ since=int(time.time())-days*86400
+ result=[]
+ for s in rows(c,'SELECT code,name FROM ta_stores ORDER BY code'):
+  args=(s['code'],since)
+  a=one(c,"SELECT COUNT(*) AS requests, COALESCE(SUM(CASE WHEN kind='order' THEN 1 ELSE 0 END),0) AS orders, COALESCE(SUM(CASE WHEN kind='quote' THEN 1 ELSE 0 END),0) AS quotes, COALESCE(SUM(CASE WHEN kind='order' AND status='delivered' THEN 1 ELSE 0 END),0) AS delivered, COALESCE(SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END),0) AS cancelled, COALESCE(SUM(CASE WHEN status='new' THEN 1 ELSE 0 END),0) AS pending, COALESCE(SUM(CASE WHEN kind='order' AND status='delivered' THEN total ELSE 0 END),0) AS revenue, COALESCE(SUM(CASE WHEN kind='order' AND status='delivered' THEN total-cost-expense ELSE 0 END),0) AS profit FROM ta_orders WHERE store=? AND created>=?",args)
+  a={k:int(v) for k,v in a.items()}
+  a['visits']=one(c,'SELECT COUNT(*) AS n FROM ta_visits WHERE store=? AND last_seen>=?',args)['n']
+  a['discount']=int(one(c,"SELECT COALESCE(SUM(d.discount),0) AS n FROM ta_order_discount d JOIN ta_orders o ON o.id=d.id WHERE o.store=? AND o.created>=? AND o.status='delivered'",args)['n'])
+  result.append(s|a)
+ return result
+def create_order(c,uid,store,first,d):
+ nonce=txt(d['nonce'],80)
+ if not re.fullmatch(r'[A-Za-z0-9_-]{12,80}',nonce):raise ValueError('Некорректный номер запроса')
+ prev=one(c,'SELECT id,total FROM ta_orders WHERE uid=? AND nonce=?',(uid,nonce))
+ if prev:return prev,False
+ if one(c,'SELECT COUNT(*) AS n FROM ta_orders WHERE uid=? AND created>?',(uid,int(time.time())-60))['n']>=8:raise ValueError('Слишком много запросов. Повторите через минуту.')
+ mode=d.get('mode');kind=d.get('kind','order')
+ contact=txt(d.get('contact',''),150);name=txt(d.get('name',''),100)
+ if not contact or not name:raise ValueError('Укажите имя и контакт')
+ preview,cost,code=prepare_order(c,store,d)
+ items=preview['items'];total=preview['total']
+ if kind=='order':
+  if 'expected_total' in d:
+   if amount(d['expected_total'],30000000000000)!=total or any(amount(x.get('unit',0))!=i['unit'] for x,i in zip(d['items'],items)):raise ValueError('Цена изменилась. Пересчитайте заказ.')
+  elif code or any(amount(x.get('unit',0))!=i['unit'] for x,i in zip(d['items'],items)):raise ValueError('Цена изменилась. Подтвердите текущую цену.')
  oid=secrets.token_hex(8)
  insert=c.execute('INSERT INTO ta_orders(id,uid,store,first_store,mode,items,total,cost,status,contact,name,comment,created,kind,nonce) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,nonce) DO NOTHING',(oid,uid,store,first,mode,js(items),total,cost,'new',contact,name,txt(d.get('comment',''),500),int(time.time()),kind,nonce))
  if not insert.rowcount:return one(c,'SELECT id,total FROM ta_orders WHERE uid=? AND nonce=?',(uid,nonce)),False
- return {'id':oid,'total':total},True
+ if preview['discount']:c.execute('INSERT INTO ta_order_discount(id,discount,code) VALUES(?,?,?)',(oid,preview['discount'],code))
+ return {'id':oid,'total':total,'discount':preview['discount']},True
 def role(c,tid):
  if tid in OWNER or (DEMO and tid=='demo'):return 'owner',list(STORES)
  if not tid:return 'buyer',[]
@@ -244,7 +324,7 @@ class Handler(BaseHTTPRequestHandler):
    if not p.path.startswith('/api/'): 
     f={'/':'index.html','/style.css':'style.css','/app.js':'app.js','/placeholder.webp':'placeholder.webp'}.get(p.path)
     if not f:return self.reply(404,{'error':'Не найдено'})
-    return self.reply(200,(ROOT/'public'/f).read_bytes(),{'html':'text/html; charset=utf-8','css':'text/css','js':'application/javascript','webp':'image/webp'}[f.split('.')[-1]],'public, max-age=86400' if f in ('style.css','app.js') and q.get('v')=='140' else 'no-store')
+    return self.reply(200,(ROOT/'public'/f).read_bytes(),{'html':'text/html; charset=utf-8','css':'text/css','js':'application/javascript','webp':'image/webp'}[f.split('.')[-1]],'public, max-age=86400' if f in ('style.css','app.js') and q.get('v')=='150' else 'no-store')
    d={}
    if post:
     n=int(self.headers.get('Content-Length',0))
@@ -284,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
    with db() as c:
     r,allowed=role(c,tid)
     if path.startswith('admin/') and r=='buyer':raise PermissionError('Нет доступа')
-    if path in ('admin/design','admin/availability') and r!='owner':raise PermissionError('Нет доступа')
+    if path in ('admin/design','admin/availability','admin/business','admin/promotions','admin/bulk') and r!='owner':raise PermissionError('Нет доступа')
     if path=='catalog' and not post:
      now=int(time.time());c.execute('INSERT INTO ta_visits(uid,store,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(uid,store) DO UPDATE SET last_seen=excluded.last_seen',(uid,store,now,now))
      if tg:
@@ -298,7 +378,25 @@ class Handler(BaseHTTPRequestHandler):
      availability={}
      for a in rows(c,"SELECT a.sku,a.store,a.status,a.updated FROM ta_store_availability a JOIN ta_products p ON p.sku=a.sku JOIN ta_stores s ON s.code=a.store WHERE p.active=1 AND a.store<>'DIRECT'"):
       availability.setdefault(a['sku'],{})[a['store']]={'status':a['status'],'updated':a['updated']}
-     for product in result['products']:product['availability']=availability.get(product['sku'],{})
+     promos=[p for p in active_promotions(c,store) if not p['code']]
+     for product in result['products']:
+      product['availability']=availability.get(product['sku'],{})
+      pct=best_discount(promos,product['sku'])
+      if pct and product['stock']>0:
+       product['base_prices']=product['prices'].copy()
+       product['prices']={k:discounted(v,pct) for k,v in product['prices'].items()}
+       product['discount_percent']=pct
+     result['promotions']=[{k:p[k] for k in ('id','title','sku','percent','end')} for p in promos]
+     result['banner_sku']=business_settings(c)['banner_sku']
+    elif path=='checkout/preview' and post:result=prepare_order(c,store,d)[0]
+    elif path=='admin/business' and not post:
+     result={'settings':business_settings(c),'promotions':promotions(c),'report':business_report(c,amount(q.get('days','30'),90)),'telegram_configured':bool(BOT and (OWNER or os.getenv('RETAIL_MANAGER_CHAT_ID')))}
+    elif path=='admin/business' and post:result=save_business(c,d)
+    elif path=='admin/promotions' and post:
+     if d.get('delete'):
+      c.execute('DELETE FROM ta_promotions WHERE id=?',(txt(d['delete'],32),));result={'ok':True}
+     else:result=save_promotion(c,d)
+    elif path=='admin/bulk' and post:result=bulk_edit(c,d)
     elif path=='admin/availability' and not post:
      sku=txt(q.get('sku',''),100)
      if not one(c,'SELECT sku FROM ta_products WHERE sku=?',(sku,)):raise ValueError('Нет товара')
@@ -325,6 +423,7 @@ class Handler(BaseHTTPRequestHandler):
      first=one(c,'SELECT store FROM ta_visits WHERE uid=? ORDER BY first_seen,store LIMIT 1',(uid,))
      result,new=create_order(c,uid,store,first['store'] if first else store,d)
      if new:
+      settings=business_settings(c)
       order_notice=one(c,'SELECT items,name,contact FROM ta_orders WHERE id=?',(result['id'],))
       recipients=json.loads(one(c,'SELECT managers FROM ta_stores WHERE code=?',(store,))['managers'])
       recipients=list(dict.fromkeys(recipients+([os.getenv('RETAIL_MANAGER_CHAT_ID')] if os.getenv('RETAIL_MANAGER_CHAT_ID') else sorted(OWNER))))
@@ -371,9 +470,10 @@ class Handler(BaseHTTPRequestHandler):
      expense=amount(d.get('expense',o['expense'])) if r=='owner' else o['expense']
      c.execute('UPDATE ta_orders SET status=?,carrier=?,tracking=?,track_url=?,expense=? WHERE id=?',(st,carrier,tracking,track_url,expense,o['id']));result={'ok':True}
     else:return self.reply(404,{'error':'Не найдено'})
-   if path=='order' and new:
+   if path=='order' and new and settings['notify_quotes' if d.get('kind')=='quote' else 'notify_orders']:
     items='\n'.join(f"{i['name']} × {i['qty']}" for i in json.loads(order_notice['items']))
-    message=f"TECH AVENUE · {STORES[store]}\nЗаявка {result['id']}\n{order_notice['name']} · {order_notice['contact']}\n{items}\n{MODES[d['mode']]} · "+(f"{result['total']} ₽" if d.get('kind','order')=='order' else 'Запрос цены')
+    label="Запрос цены" if d.get("kind")=="quote" else "Новый заказ"
+    message=f"TECH AVENUE · {STORES[store]}\n{label} {result['id']}\n{order_notice['name']} · {order_notice['contact']}\n{items}\n{MODES[d['mode']]} · "+(f"{result['total']} ₽" if d.get('kind','order')=='order' else 'Запрос цены')
     def send_all():
      for chat in recipients:notify(chat,message)
     threading.Thread(target=send_all,daemon=True).start()
