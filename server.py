@@ -71,6 +71,7 @@ def init():
   c.execute("CREATE TABLE IF NOT EXISTS ta_events(id TEXT PRIMARY KEY,uid TEXT NOT NULL,store TEXT NOT NULL,channel TEXT NOT NULL,sku TEXT NOT NULL,created BIGINT NOT NULL)")
   c.execute("CREATE INDEX IF NOT EXISTS ta_orders_store_date ON ta_orders(store,created)")
   c.execute("CREATE TABLE IF NOT EXISTS ta_design(id INTEGER PRIMARY KEY,payload TEXT NOT NULL)")
+  c.execute("CREATE TABLE IF NOT EXISTS ta_store_availability(sku TEXT NOT NULL,store TEXT NOT NULL,status TEXT NOT NULL,updated BIGINT NOT NULL,PRIMARY KEY(sku,store))")
   retail_drive.init(c)
   for k,v in STORES.items():c.execute('INSERT INTO ta_stores(code,name) VALUES(?,?) ON CONFLICT(code) DO NOTHING',(k,v))
   if DEMO and not one(c,'SELECT sku FROM ta_products LIMIT 1'):
@@ -243,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
    if not p.path.startswith('/api/'): 
     f={'/':'index.html','/style.css':'style.css','/app.js':'app.js','/placeholder.webp':'placeholder.webp'}.get(p.path)
     if not f:return self.reply(404,{'error':'Не найдено'})
-    return self.reply(200,(ROOT/'public'/f).read_bytes(),{'html':'text/html; charset=utf-8','css':'text/css','js':'application/javascript','webp':'image/webp'}[f.split('.')[-1]],'public, max-age=86400' if f in ('style.css','app.js') and q.get('v')=='130' else 'no-store')
+    return self.reply(200,(ROOT/'public'/f).read_bytes(),{'html':'text/html; charset=utf-8','css':'text/css','js':'application/javascript','webp':'image/webp'}[f.split('.')[-1]],'public, max-age=86400' if f in ('style.css','app.js') and q.get('v')=='140' else 'no-store')
    d={}
    if post:
     n=int(self.headers.get('Content-Length',0))
@@ -283,7 +284,7 @@ class Handler(BaseHTTPRequestHandler):
    with db() as c:
     r,allowed=role(c,tid)
     if path.startswith('admin/') and r=='buyer':raise PermissionError('Нет доступа')
-    if path=='admin/design' and r!='owner':raise PermissionError('Нет доступа')
+    if path in ('admin/design','admin/availability') and r!='owner':raise PermissionError('Нет доступа')
     if path=='catalog' and not post:
      now=int(time.time());c.execute('INSERT INTO ta_visits(uid,store,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(uid,store) DO UPDATE SET last_seen=excluded.last_seen',(uid,store,now,now))
      if tg:
@@ -293,6 +294,24 @@ class Handler(BaseHTTPRequestHandler):
      result={'store':store,'shop':s['name'],'contacts':json.loads(s['contacts']),'role':r,'demo':DEMO,'products':[view_product(x,s,over.get(x['sku'])) for x in rows(c,'SELECT * FROM ta_products WHERE active=1 ORDER BY name')]}
      retail_drive.overlay(c,result['products'])
      result['design']=get_design(c)
+     result['shops']=[{'code':x['code'],'name':x['name']} for x in rows(c,"SELECT code,name FROM ta_stores WHERE code<>'DIRECT' ORDER BY code")]
+     availability={}
+     for a in rows(c,"SELECT a.sku,a.store,a.status,a.updated FROM ta_store_availability a JOIN ta_products p ON p.sku=a.sku JOIN ta_stores s ON s.code=a.store WHERE p.active=1 AND a.store<>'DIRECT'"):
+      availability.setdefault(a['sku'],{})[a['store']]={'status':a['status'],'updated':a['updated']}
+     for product in result['products']:product['availability']=availability.get(product['sku'],{})
+    elif path=='admin/availability' and not post:
+     sku=txt(q.get('sku',''),100)
+     if not one(c,'SELECT sku FROM ta_products WHERE sku=?',(sku,)):raise ValueError('Нет товара')
+     result={'items':rows(c,'SELECT store,status,updated FROM ta_store_availability WHERE sku=?',(sku,)),'shops':[{'code':x['code'],'name':x['name']} for x in rows(c,"SELECT code,name FROM ta_stores WHERE code<>'DIRECT' ORDER BY code")]}
+    elif path=='admin/availability' and post:
+     sku=txt(d['sku'],100);values=d.get('statuses')
+     if not one(c,'SELECT sku FROM ta_products WHERE sku=?',(sku,)):raise ValueError('Нет товара')
+     allowed_codes={x['code'] for x in rows(c,"SELECT code FROM ta_stores WHERE code<>'DIRECT'")}
+     if not isinstance(values,dict) or not values or set(values)-allowed_codes or any(v not in ('available','unavailable','unknown') for v in values.values()):raise ValueError('Проверьте наличие по магазинам')
+     for code,status in values.items():
+      c.execute('INSERT INTO ta_store_availability(sku,store,status,updated) VALUES(?,?,?,?) ON CONFLICT(sku,store) DO UPDATE SET status=excluded.status,updated=excluded.updated',(sku,code,status,int(time.time())))
+     result={'ok':True}
+
     elif path=='design' and not post:result=get_design(c)
     elif path=='admin/design' and not post and r=='owner':result=get_design(c)
     elif path=='admin/design' and post and r=='owner':
