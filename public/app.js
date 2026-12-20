@@ -36,8 +36,20 @@ async function getAdminData(){
  return fresh
 }
 function showBanner(){
- if(!design.banner_enabled||!design.banner_title||page!=='catalog')return;
- const hero=el('section','promo-banner'+(design.banner_motion?' motion':''));hero.append(el('h2','',design.banner_title));if(design.banner_text)hero.append(el('p','',design.banner_text));A.append(hero)
+ if(page!=='catalog')return;
+ const hero=(title,body,p,end,motion)=>{
+  const box=el('section','promo-banner business-banner'+(motion?' motion':'')),copy=el('div','banner-copy');
+  copy.append(el('h2','',title));if(body)copy.append(el('p','',body));
+  if(end){const clock=el('span','promo-clock');copy.append(clock);
+   const tick=()=>{const t=Math.max(0,end-Math.floor(Date.now()/1000));clock.textContent=t?Math.floor(t/86400)+' д '+String(Math.floor(t%86400/3600)).padStart(2,'0')+':'+String(Math.floor(t%3600/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0'):'Акция завершена';return t};
+   if(tick()){const timer=setInterval(()=>{if(!box.isConnected||!tick())clearInterval(timer)},1000)}
+  }
+  if(p){copy.append(button('Подробнее',()=>details(p),'banner-action'));if(p.photos?.length)box.append(image(p))}
+  box.prepend(copy);A.append(box)
+ };
+ if(design.banner_enabled&&design.banner_title)hero(design.banner_title,design.banner_text,data.products.find(p=>p.sku===data.banner_sku),0,design.banner_motion);
+ const promos=(data.promotions||[]).filter(p=>p.end>Date.now()/1000&&(!p.sku||data.products.some(x=>x.sku===p.sku&&x.stock>0&&Object.values(x.prices).some(Boolean)))).sort((a,b)=>b.percent-a.percent);
+ if(promos.length){const p=promos[0];hero(p.title,'Скидка '+p.percent+'%'+(p.sku?' на выбранную модель':''),data.products.find(x=>x.sku===p.sku),p.end,false)}
 }
 function studio(){
  const draft={...design}, form=el('section','panel design-studio'), sample=el('div','studio-sample');
@@ -147,7 +159,7 @@ function similar(p){
  function score(x){const v=catalogFacts(x);let n=0;if(p.type&&x.type===p.type)n+=3;if(p.brand&&x.brand===p.brand)n+=2;for(const k of ['power','battery','price'])if(base[k]>0&&v[k]>0)n+=Math.max(0,2-2*Math.abs(v[k]/base[k]-1));if(x.stock>0)n+=.25;return n}
  return candidates.sort((a,b)=>score(b)-score(a)||a.name.localeCompare(b.name,'ru')).slice(0,4)
 }
-function card(p){const n=el('article','card'),o=button('',()=>details(p),'open');o.append(image(p),el('div','title',p.name),el('span','stock'+(p.stock?'':' no'),p.stock?'В наличии':'Нет в наличии'));n.append(o);const r=el('div','row between');r.append(el('div','cost',rub(p.prices.cash)),(()=>{const fav=button(favorites.has(p.sku)?'♥':'♡',()=>{favorites.has(p.sku)?favorites.delete(p.sku):favorites.add(p.sku);localStorage.setItem('ta_fav',JSON.stringify([...favorites]));fav.textContent=favorites.has(p.sku)?'♥':'♡';fav.setAttribute('aria-pressed',String(favorites.has(p.sku)));if(page==='favorite')catalog()},'fav');fav.setAttribute('aria-label','Избранное: '+p.name);fav.setAttribute('aria-pressed',String(favorites.has(p.sku)));return fav})());n.append(r,compareButton(p));return n}
+function card(p){const n=el('article','card'),o=button('',()=>details(p),'open');o.append(image(p),el('div','title',p.name),el('span','stock'+(p.stock?'':' no'),p.stock?'В наличии':'Нет в наличии'));n.append(o);const r=el('div','row between');r.append(el('div','cost',rub(p.prices.cash)),(()=>{const fav=button(favorites.has(p.sku)?'♥':'♡',()=>{favorites.has(p.sku)?favorites.delete(p.sku):favorites.add(p.sku);localStorage.setItem('ta_fav',JSON.stringify([...favorites]));fav.textContent=favorites.has(p.sku)?'♥':'♡';fav.setAttribute('aria-pressed',String(favorites.has(p.sku)));if(page==='favorite')catalog()},'fav');fav.setAttribute('aria-label','Избранное: '+p.name);fav.setAttribute('aria-pressed',String(favorites.has(p.sku)));return fav})());if(p.discount_percent&&p.base_prices?.cash&&p.prices.cash<p.base_prices.cash)n.append(el('div','sale-line','−'+p.discount_percent+'% · Было '+rub(p.base_prices.cash)));n.append(r,compareButton(p));return n}
 function catalog(){
  A.replaceChildren();showBanner();
  const i=el('input','search');i.placeholder='Поиск товаров';i.value=search;i.setAttribute('aria-label','Поиск товаров');
@@ -163,7 +175,30 @@ function catalog(){
  function draw(){if(!g.isConnected)return;g.replaceChildren();foot.replaceChildren();shown=0;const q=search.toLocaleLowerCase('ru').replaceAll('ё','е').trim();const active=Object.values(smartFilters).filter(Boolean).length;filterButton.textContent=active?'Фильтры · '+active:'Фильтры';items=sortProducts(productIndex.filter(({p,key})=>(page!=='favorite'||favorites.has(p.sku))&&(!cat||p.category===cat)&&q.split(/\s+/).every(t=>key.includes(t))&&filterItem(p,smartFilters)).map(x=>x.p),sortMode);if(!items.length){g.append(el('p','empty','Нет товаров по выбранным условиям'));syncCompare();return}appendPage()}
  sort.onchange=()=>{sortMode=sort.value;draw()};i.oninput=()=>{search=i.value;clearTimeout(timer);timer=setTimeout(draw,90)};draw()
 }
-function checkout(items,m,kind='order'){const d=modal(kind==='quote'?'Запрос цены / наличия':'Оформление заявки'), form=el('div','form');for(const x of items)form.append(el('p','',x.name+' × '+x.qty+(x.unit?' · '+rub(x.unit*x.qty):'')));form.append(el('p','muted',modes[m]+' · Без онлайн-оплаты. Менеджер подтвердит условия.'));const [nl,n]=input('Имя',T?.initDataUnsafe?.user?.first_name||''),[cl,c]=input('Телефон или Telegram',T?.initDataUnsafe?.user?.username?'@'+T.initDataUnsafe.user.username:''),[ml,cm]=input('Комментарий');form.append(nl,cl,ml);const nonce=crypto.randomUUID().replaceAll('-','');form.append(button('Отправить заявку',async()=>{const r=await api('order',{items,mode:m,kind,name:n.value,contact:c.value,comment:cm.value,nonce});if(kind==='order'){cart={};save()}d.close();msg('Заявка '+r.id+' сохранена.');if(page==='basket')basket()},'primary'));d.append(form)}
+function checkout(items,m,kind='order'){
+ const d=modal(kind==='quote'?'Запрос цены / наличия':'Оформление заявки'), form=el('div','form'), lines=el('div'), notice=el('p','muted');
+ const [nl,n]=input('Имя',T?.initDataUnsafe?.user?.first_name||''),[cl,c]=input('Телефон или Telegram',T?.initDataUnsafe?.user?.username?'@'+T.initDataUnsafe.user.username:''),[ml,cm]=input('Комментарий');
+ const nonce=crypto.randomUUID().replaceAll('-','');let preview=null,code='';
+ function draw(list){lines.replaceChildren();for(const x of list)lines.append(el('p','',x.name+' × '+x.qty+(x.unit?' · '+rub(x.unit*x.qty):'')))}
+ draw(items);form.append(lines,el('p','muted',modes[m]+' · Без онлайн-оплаты. Менеджер подтвердит условия.'));
+ const submit=button('Отправить заявку',async()=>{
+  if(kind==='order'&&!preview)throw Error('Сначала подтвердите стоимость');
+  const r=await api('order',{items:preview?.items||items,mode:m,kind,name:n.value,contact:c.value,comment:cm.value,nonce,promo:code,...(preview?{expected_total:preview.total}:{})});
+  if(kind==='order'){cart={};save()}d.close();msg('Заявка '+r.id+' сохранена.');if(page==='basket')basket()
+ },'primary');
+ if(kind==='order'){
+  const [l,promo]=input('Промокод (если есть)');promo.maxLength=32;submit.disabled=true;
+  const calc=button('Рассчитать и подтвердить стоимость',async()=>{
+   preview=null;submit.disabled=true;const wanted=promo.value.trim();notice.textContent='Расчёт…';
+   const r=await api('checkout/preview',{items,mode:m,kind,promo:wanted});
+   if(promo.value.trim()!==wanted||!form.isConnected)return;
+   preview=r;code=wanted;draw(r.items);notice.textContent='Итого: '+rub(r.total)+(r.discount?' · Экономия '+rub(r.discount):'');submit.disabled=false
+  });
+  promo.oninput=()=>{preview=null;submit.disabled=true;notice.textContent='Нажмите «Рассчитать»'};
+  form.append(l,calc,notice);
+ }
+ form.append(nl,cl,ml,submit);d.append(form)
+}
 function basket(){A.replaceChildren(el('h1','','Корзина'));let items=[],total=0,bad=false;for(const [sku,x] of Object.entries(cart)){const p=data.products.find(x=>x.sku===sku);const n=el('div','panel');if(!p){n.append(el('p','','Товар удалён'));bad=true}else{const unit=p.prices[x.mode];n.append(el('h3','',p.name),el('p','',modes[x.mode]+' · '+rub(unit)));const [l,q]=input('Количество',x.qty,'number');q.min=1;q.max=Math.max(1,p.stock);q.onchange=()=>{x.qty=Math.max(1,Math.min(p.stock,Math.floor(+q.value)||1));save();basket()};n.append(l);if(!unit||x.qty>p.stock)bad=true;items.push({sku,name:p.name,qty:x.qty,unit});total+=(unit||0)*x.qty}n.append(button('Удалить',()=>{delete cart[sku];save();basket()}));A.append(n)}if(!Object.keys(cart).length){A.append(el('p','empty','Корзина пока пуста'));return}A.append(el('h2','','Итого '+rub(total)));const b=button('Оформить заявку',()=>checkout(items,Object.values(cart)[0].mode),'primary wide');b.disabled=bad||!items.length;A.append(b);if(bad)A.append(el('p','danger','Проверьте остатки и цены.'))}
 async function profile(){A.replaceChildren(el('h1','','Профиль'),el('h2','','Мои заказы'));const rev=revision, orders=await api('orders');if(rev!==revision)return;for(const o of orders){const n=el('section','panel');n.append(el('h3','','№ '+o.id),el('p','',states[o.status]||o.status),el('p','muted',modes[o.mode]+' · '+rub(o.total)));for(const i of JSON.parse(o.items))n.append(el('p','',i.name+' × '+i.qty));if(o.carrier||o.tracking)n.append(el('p','',o.carrier+' · '+o.tracking));if(o.track_url){const a=el('a','','Отследить отправление');a.href=o.track_url;a.target='_blank';a.rel='noopener noreferrer';n.append(a)}A.append(n)}if(!orders.length)A.append(el('p','empty','Заказов пока нет'));A.append(contactButtons());if(data.demo)A.append(button(demoAdmin?'Выйти из демо админки':'Демо: открыть админку',async()=>{demoAdmin=!demoAdmin;await boot();if(demoAdmin)admin()}))}
 function renderPage(next){resetPreview();if(page==='admin')invalidateAdmin();page=next;revision++;document.querySelectorAll('nav button').forEach(b=>{const active=b.dataset.page===page;b.classList.toggle('active',active);if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});if(page==='basket')basket();else if(page==='profile')profile().catch(e=>msg(e.message));else catalog()}
@@ -176,9 +211,9 @@ async function admin(tab='report'){
  resetPreview();page='admin';document.querySelectorAll('nav button').forEach(b=>{b.classList.remove('active');b.removeAttribute('aria-current')});const rev=++revision;A.replaceChildren(el('h1','','Управление'),el('p','muted','Загрузка…'));
  const x=await getAdminData();if(rev!==revision)return;adminData=x;
  A.replaceChildren(el('h1','','Управление'));const tabs=el('div','admin-tabs');
- for(const [k,v] of Object.entries(x.role==='owner'?{report:'Отчёты',orders:'Заявки и заказы',stores:'Магазины',products:'Каталог и цены',drive:'Google Drive',audience:'Аудитория',design:'Дизайн'}:{report:'Отчёты',orders:'Заявки и заказы'})){const t=button(v,()=>admin(k),tab===k?'primary':'');t.prepend(uiIcon(k));t.setAttribute('aria-pressed',String(tab===k));tabs.append(t)}
+ for(const [k,v] of Object.entries(x.role==='owner'?{report:'Отчёты',orders:'Заявки и заказы',stores:'Магазины',products:'Каталог и цены',drive:'Google Drive',audience:'Аудитория',design:'Дизайн',business:'Business Studio'}:{report:'Отчёты',orders:'Заявки и заказы'})){const pending=k==='orders'?x.orders.filter(o=>o.status==='new').length:0;const t=button(v+(pending?' · '+pending:''),()=>admin(k),tab===k?'primary':'');t.prepend(uiIcon(k));t.setAttribute('aria-pressed',String(tab===k));tabs.append(t)}
  A.append(tabs);
- if(tab==='design'&&x.role==='owner'){const saved=await api('admin/design');if(rev!==revision)return;design={...designDefaults,...saved};data.design=design;resetPreview();studio()}else if(tab==='drive'){
+ if(tab==='business'&&x.role==='owner'){await businessStudio(x,rev)}else if(tab==='design'&&x.role==='owner'){const saved=await api('admin/design');if(rev!==revision)return;design={...designDefaults,...saved};data.design=design;resetPreview();studio()}else if(tab==='drive'){
   A.append(el('h2','','Общие фотографии'),el('p','muted','Одна папка с Мироптомом. Только чтение, до 3 фото каждой точно совпавшей модели. Розничные цены и остатки не меняются.'));
   const panel=el('section','panel'),details=el('div'),refresh=button('Обновить статус',()=>load()),start=button('Синхронизировать фото',async()=>{await api('admin/drive/sync',{});await load()},'primary');
   panel.append(details,start,refresh);A.append(panel);let timer;
@@ -212,6 +247,44 @@ async function admin(tab='report'){
   const sync=el('div','panel');sync.append(el('h3','','Розничный прайс'),el('p','muted','Отдельный XLSX/CSV. Пустые ячейки сохраняют существующие данные.'));const file=el('input');file.type='file';file.accept='.xlsx,.csv';sync.append(file,button('Импортировать файл',async()=>{const f=file.files[0];if(!f||f.size>1400000)throw Error('Выберите XLSX/CSV до 1,4 МБ');const bytes=new Uint8Array(await f.arrayBuffer());let b='';for(let i=0;i<bytes.length;i+=8192)b+=String.fromCharCode(...bytes.slice(i,i+8192));if(!confirm('Обновить розничный каталог по артикулам?'))return;const r=await api('admin/import',{name:f.name,file:btoa(b)});await admin('products');msg('Импортировано: '+r.count)}),button('Обновить из Google Sheets',async()=>{if(!confirm('Обновить розничный каталог из отдельной таблицы?'))return;const r=await api('admin/sheets',{});await admin('products');msg('Импортировано: '+r.count)}));A.append(sync);const q=el('input');q.placeholder='Название или артикул';const list=el('div');A.append(q,list);
   function draw(){list.replaceChildren();for(const p of x.products.filter(p=>(p.name+' '+p.sku+' '+(p.brand||'')).toLowerCase().includes(q.value.toLowerCase()))){const n=el('div','panel');n.append(el('h3','',p.name),el('p','muted',p.sku+' · '+p.category+' · Остаток: '+p.stock+(p.shared?' · Синхронизация':'')),el('p','',rub(p.cash||null)+(p.active?'':' · Скрыт')),button('Редактировать',()=>editProduct(p)),button('Наличие по магазинам',()=>editAvailability(p)));list.append(n)}}q.oninput=draw;draw();
  }
+}
+async function businessStudio(x,rev){
+ const wrap=el('section','business-studio');A.append(wrap);
+ const days=selection({'7':'7 дней','30':'30 дней','90':'90 дней'},'30'), stats=el('div','business-stats');wrap.append(el('h2','','Business Studio'),days,stats);
+ const initial=await api('admin/business?days=30');if(rev!==revision)return;
+ let sequence=0;
+ function report(r){stats.replaceChildren();const sums=k=>r.reduce((n,a)=>n+Number(a[k]),0),g=el('div','metrics');
+  for(const [k,v] of [['Новые заявки',sums('pending')],['Выручка',rub(sums('revenue'))],['Расчётная прибыль',rub(sums('profit'))],['Скидки',rub(sums('discount'))]]){const a=el('div','metric');a.append(el('small','',k),el('b','',v));g.append(a)}
+  stats.append(g,el('p','muted','Расчётная прибыль доставленных заказов = выручка − себестоимость − расходы. Период по дате создания заказа.'));
+  for(const a of r){const panel=el('div','panel');panel.append(el('h3','',a.name),el('p','','Посетители: '+a.visits+' · Заказы: '+a.orders+' · Запросы: '+a.quotes),el('p','','Доставлено: '+a.delivered+' · Отменено: '+a.cancelled+' · Новые: '+a.pending),el('p','','Выручка: '+rub(a.revenue)+' · Прибыль: '+rub(a.profit)),el('p','muted','Средний чек: '+(a.delivered?rub(Math.round(a.revenue/a.delivered)):'—')+' · Маржа: '+(a.revenue?(100*a.profit/a.revenue).toFixed(1)+'%':'—')));stats.append(panel)}
+ }
+ report(initial.report);days.onchange=async()=>{const n=++sequence;try{const r=await api('admin/business?days='+days.value);if(n===sequence&&rev===revision)report(r.report)}catch(e){msg(e.message)}};
+ const promo=el('section','panel');promo.append(el('h3','','Акции и промокоды'),button('Создать акцию',()=>editPromotion({},x),'primary'));
+ for(const p of initial.promotions){const row=el('div','campaign-row');const status=!p.enabled?'Выключена':p.end<=Date.now()/1000?'Завершена':p.start>Date.now()/1000?'Запланирована':'Активна';
+ row.append(el('b','',p.title+' · −'+p.percent+'%'),el('p','muted',status+' · '+(p.code?'Код: '+p.code:'Автоматическая')+' · '+new Date(p.end*1000).toLocaleString('ru-RU')),button('Редактировать',()=>editPromotion(p,x)),button('Удалить',async()=>{if(confirm('Удалить акцию?')){await api('admin/promotions',{delete:p.id});setCatalog(await api('catalog'));await admin('business')}}));promo.append(row)}
+ wrap.append(promo,button('Массовое редактирование цен и остатков',()=>bulkDialog(x),'wide'));
+ const panel=el('section','panel form');panel.append(el('h3','','Баннер и уведомления'));
+ const sku=selection({'':'Без фото',...Object.fromEntries(x.products.filter(p=>p.active).map(p=>[p.sku,p.name]))},initial.settings.banner_sku);
+ const label=el('label','','Фото товара в баннере «Дизайн»');label.append(sku);panel.append(label);
+ const opts={};for(const [k,t] of [['notify_orders','Telegram: новые заказы'],['notify_quotes','Telegram: запросы цены']]){const l=el('label','check-label'),i=el('input');i.type='checkbox';i.checked=initial.settings[k];l.append(i,el('span','',t));panel.append(l);opts[k]=i}
+ panel.append(el('p','muted',initial.telegram_configured?'Получатели берутся из текущих настроек магазинов и владельца.':'Telegram-уведомления требуют настроенного бота и получателей.'),button('Сохранить',async()=>{await api('admin/business',{banner_sku:sku.value,notify_orders:opts.notify_orders.checked,notify_quotes:opts.notify_quotes.checked});setCatalog(await api('catalog'));msg('Настройки сохранены')},'primary'));wrap.append(panel);
+}
+function editPromotion(p,x){
+ const d=modal(p.id?'Редактировать акцию':'Новая акция'),f=el('div','form');
+ const title=formField(f,'Название',p.title||''),code=formField(f,'Промокод (пусто = автоматическая акция)',p.code||''),percent=formField(f,'Скидка, %',p.percent||10,'number');percent.min=1;percent.max=90;
+ const pick=(label,values,value)=>{const l=el('label','',label),s=selection(values,value);l.append(s);f.append(l);return s};
+ const store=pick('Магазин',{'':'Все магазины',...Object.fromEntries(x.stores.map(s=>[s.code,s.name]))},p.store||''),sku=pick('Товар',{'':'Все товары',...Object.fromEntries(x.products.filter(p=>p.active).map(p=>[p.sku,p.name]))},p.sku||'');
+ const local=t=>{const a=new Date(t*1000);return new Date(a.getTime()-a.getTimezoneOffset()*60000).toISOString().slice(0,16)};
+ const now=Math.floor(Date.now()/1000),start=formField(f,'Начало (местное время)',local(p.start||now),'datetime-local'),end=formField(f,'Окончание (местное время)',local(p.end||now+86400),'datetime-local');
+ const [l,enabled]=input('Акция включена','','checkbox');enabled.checked=p.enabled??true;f.append(l,el('p','muted','Скидки не суммируются. Применяется максимальная подходящая скидка.'));
+ f.append(button('Сохранить акцию',async()=>{await api('admin/promotions',{id:p.id||'',title:title.value,code:code.value,percent:Number(percent.value),store:store.value,sku:sku.value,start:Math.floor(new Date(start.value).getTime()/1000),end:Math.floor(new Date(end.value).getTime()/1000),enabled:enabled.checked});setCatalog(await api('catalog'));await closeRefresh('business')},'primary'));d.append(f)
+}
+function bulkDialog(x){
+ const d=modal('Массовое редактирование'),f=el('div','form'),search=el('input'),list=el('div','bulk-list'),chosen=new Set(),count=el('p','muted');
+ search.placeholder='Найти товары';f.append(search,count,list);
+ function draw(){list.replaceChildren();for(const p of x.products.filter(p=>(p.name+' '+p.sku+' '+p.category).toLowerCase().includes(search.value.toLowerCase()))){const l=el('label','check-label'),i=el('input');i.type='checkbox';i.checked=chosen.has(p.sku);i.onchange=()=>{i.checked?chosen.add(p.sku):chosen.delete(p.sku);count.textContent='Выбрано: '+chosen.size};l.append(i,el('span','',p.name+(p.shared?' · синхр. остаток':'')));list.append(l)}count.textContent='Выбрано: '+chosen.size}
+ search.oninput=draw;draw();const fields={};for(const [k,t] of [['cash','Наличные, ₽'],['avito','Авито, ₽'],['safe','Полная защита, ₽'],['cost','Себестоимость, ₽'],['stock','Остаток']])fields[k]=formField(f,t,'','number');
+ f.append(el('p','muted','Пустое поле не изменяется. Ноль для цены = запрос цены. Индивидуальные цены магазина сохраняются. Синхронизируемые остатки защищены.'),button('Применить к выбранным',async()=>{const values=Object.fromEntries(Object.entries(fields).filter(([k,i])=>i.value!=='').map(([k,i])=>[k,i.value]));if(!chosen.size||!Object.keys(values).length)throw Error('Выберите товары и заполните поля');if(!confirm('Обновить '+chosen.size+' товаров?'))return;const r=await api('admin/bulk',{skus:[...chosen],fields:values});setCatalog(await api('catalog'));await closeRefresh('business');msg('Обновлено: '+r.count)},'primary'));d.append(f)
 }
 function editStore(s){const d=modal(s.name),f=el('div','form'),c=JSON.parse(s.contacts), fields={};
  for(const [k,v] of Object.entries({max:'Ссылка MAX',whatsapp:'Ссылка WhatsApp',telegram:'Ссылка Telegram',phone:'Телефон',protection:'Условия полной защиты'}))fields[k]=k==='protection'?area(f,v,c[k]):formField(f,v,c[k]);

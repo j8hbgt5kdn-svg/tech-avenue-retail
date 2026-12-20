@@ -196,3 +196,20 @@ dialog {background:var(--surface);}
 .gallery-controls span {font-size:14px;font-weight:650;}
 .full-gallery::backdrop {background:#000;}
 @media(max-width:350px){.smart-tools{gap:7px;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr)}.smart-tools button,.smart-tools select{font-size:12px;padding:8px}.compare-bar{gap:5px;padding:7px;grid-template-columns:1fr 1fr}.compare-count{grid-column:1/-1}.compare-table th:first-child{min-width:88px;max-width:88px}}
+
+/* Business Studio — retains existing Liquid Glass tokens and responsive layout. */
+.business-studio,.business-stats{display:grid;gap:12px;min-width:0}
+.business-studio .panel{min-width:0;overflow-wrap:anywhere}
+.business-banner{display:flex;align-items:center;gap:12px;overflow:hidden}
+.business-banner .banner-copy{flex:1;min-width:0;position:relative;z-index:1}
+.business-banner img{width:37%;max-width:180px;max-height:150px;aspect-ratio:1;object-fit:contain;flex-shrink:0;border-radius:16px}
+.promo-clock{display:inline-block;font-variant-numeric:tabular-nums;font-weight:700;margin:4px 0}
+.banner-action{display:block;margin-top:8px}
+.sale-line{font-size:.77rem;font-weight:650;color:var(--accent-ink);overflow-wrap:anywhere;margin:4px 0}
+.campaign-row{border-top:1px solid rgba(128,128,128,.22);padding:12px 0}
+.campaign-row button{margin:4px 6px 0 0}
+.check-label{display:flex!important;flex-direction:row!important;align-items:center;gap:10px;min-height:44px}
+.check-label input[type=checkbox]{width:20px!important;height:20px;flex-shrink:0}
+.bulk-list{max-height:250px;overflow:auto;overscroll-behavior:contain}
+.business-studio select,.business-studio input{max-width:100%}
+@media(max-width:350px){.business-banner img{width:30%}.business-studio .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
